@@ -4,7 +4,7 @@ from matplotlib import pyplot as plt
 import math
 import torch
 import os
-from typing import List, Union, Sequence
+from typing import List, Union, Sequence, Tuple, Optional
 
 
 def get_dataLoaders_and_class_names(train_dir: str,
@@ -13,7 +13,11 @@ def get_dataLoaders_and_class_names(train_dir: str,
                                     test_transform: torchvision.transforms.Compose,
                                     batch_size: int,
                                     val_dir: str = None,
-                                    num_workers: int = 0):
+                                    num_workers: int = 0,
+                                    pin_memory: Optional[bool] = None,
+                                    prefetch_factor: int = 2,
+                                    persistent_workers: Optional[bool] = None,
+                                    drop_last: bool = False) -> Tuple[torch.utils.data.DataLoader, ...]:
     """
     Creates train, test, and optional validation DataLoaders, and returns class names.
 
@@ -29,6 +33,10 @@ def get_dataLoaders_and_class_names(train_dir: str,
 
     6) (Optional) val_dir (str): Path to the validation directory. Default = None.
     7) (Optional) num_workers (int): Number of subprocesses to load data in parallel. Default = 0.
+    8) (Optional) pin_memory (bool): If True, the data loader will copy Tensors into pinned memory before returning them. Defaults to True on CUDA.
+    9) (Optional) prefetch_factor (int): Number of samples loaded in advance by each worker. Default = 2.
+    10) (Optional) persistent_workers (bool): Keep workers alive between iterations. Defaults to True if num_workers > 0.
+    11) (Optional) drop_last (bool): Drop the last incomplete batch in training loader. Default = False.
     
 
     Output/Returns:
@@ -64,23 +72,43 @@ def get_dataLoaders_and_class_names(train_dir: str,
         print(f"Number of images in val dataset = {len(val_ds)}")
    
     class_names = train_ds.classes
-    
-    train_dataLoader = torch.utils.data.DataLoader(dataset=train_ds,
-                                                  batch_size=batch_size,
-                                                   num_workers=num_workers,
-                                                  shuffle=True)
-    test_dataLoader = torch.utils.data.DataLoader(dataset=test_ds,
-                                                  batch_size=batch_size,
-                                                   num_workers=num_workers,
-                                                  shuffle=False)
+
+    is_cuda = torch.cuda.is_available()
+    if pin_memory is None:
+        pin_memory = is_cuda
+    if persistent_workers is None:
+        persistent_workers = num_workers > 0
+
+    common_loader_kwargs = dict(
+        batch_size=batch_size,
+        num_workers=num_workers,
+        pin_memory=pin_memory,
+        prefetch_factor=prefetch_factor if num_workers > 0 else None,
+        persistent_workers=persistent_workers if num_workers > 0 else False,
+    )
+
+    train_dataLoader = torch.utils.data.DataLoader(
+        dataset=train_ds,
+        shuffle=True,
+        drop_last=drop_last,
+        **{k: v for k, v in common_loader_kwargs.items() if v is not None}
+    )
+    test_dataLoader = torch.utils.data.DataLoader(
+        dataset=test_ds,
+        shuffle=False,
+        drop_last=False,
+        **{k: v for k, v in common_loader_kwargs.items() if v is not None}
+    )
     
     print("Successfully got all data loaders and class names!!")
 
     if val_dir is not None:
-        val_dataLoader = torch.utils.data.DataLoader(dataset=val_ds,
-                                                  batch_size=batch_size,
-                                                   num_workers=num_workers,
-                                                  shuffle=False)
+        val_dataLoader = torch.utils.data.DataLoader(
+            dataset=val_ds,
+            shuffle=False,
+            drop_last=False,
+            **{k: v for k, v in common_loader_kwargs.items() if v is not None}
+        )
         return train_dataLoader, test_dataLoader, val_dataLoader, class_names
     else:
         return train_dataLoader, test_dataLoader, class_names
