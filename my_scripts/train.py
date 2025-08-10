@@ -6,6 +6,9 @@ from datetime import datetime
 import os
 from collections import defaultdict
 from timeit import default_timer as timer
+from torch.cuda.amp import autocast, GradScaler
+import torch.backends.cudnn as cudnn
+from typing import Optional
 
 def create_writer(model_name: str,
                  experiment_name: str):
@@ -25,7 +28,7 @@ def create_writer(model_name: str,
     writer = create_writer(model_name="VisionTransformer",
                            experiment_name="5_epochs_with_SGD")
     """
-    timestamp = datetime.now().strftime("&Y-%m-%d")
+    timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     log_dir = os.path.join("runs", timestamp, model_name, experiment_name)
     return SummaryWriter(log_dir=log_dir)
 
@@ -53,7 +56,9 @@ def train_step(model: nn.Module,
               loss_fn: nn.Module,
               optimizer: torch.optim.Optimizer,
               accuracy_fn,
-              device: str):
+              device: str,
+              use_amp: bool = True,
+              scaler: Optional[GradScaler] = None):
     """
     Performs a singe train step for one epoch in the training loop. This function is a helper fucntion for fit() method.
 
@@ -81,15 +86,29 @@ def train_step(model: nn.Module,
     model.train()
     train_loss, train_acc = 0.0, 0.0 
 
+    use_amp = bool(use_amp and ("cuda" in str(device).lower() or "mps" in str(device).lower()))
+    amp_dtype = torch.float16 if "cuda" in str(device).lower() else torch.bfloat16
+
     for X, y in tqdm(train_dataLoader):
-        X, y = X.to(device), y.to(device)
-        raw_logits = model(X)
-        loss = loss_fn(raw_logits, y)
+        X, y = X.to(device, non_blocking=True), y.to(device, non_blocking=True)
+        optimizer.zero_grad(set_to_none=True)
+
+        if use_amp:
+            assert scaler is not None, "GradScaler must be provided when use_amp is True"
+            with autocast(dtype=amp_dtype):
+                raw_logits = model(X)
+                loss = loss_fn(raw_logits, y)
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            raw_logits = model(X)
+            loss = loss_fn(raw_logits, y)
+            loss.backward()
+            optimizer.step()
+
         train_loss += loss.item()
         train_acc += accuracy_fn(y, torch.argmax(raw_logits, dim=1))
-        optimizer.zero_grad()
-        loss.backward()
-        optimizer.step()
 
     train_loss /= len(train_dataLoader)
     train_acc /= len(train_dataLoader)
@@ -100,7 +119,8 @@ def val_step(model: nn.Module,
               val_dataLoader: torch.utils.data.DataLoader,
               loss_fn: nn.Module,
               accuracy_fn,
-              device: str):
+              device: str,
+              use_amp: bool = True):
     """
     Performs a singe val step for one epoch in the training loop. This function is a helper fucntion for fit() method.
 
@@ -128,13 +148,21 @@ def val_step(model: nn.Module,
 
     val_loss, val_acc = 0.0, 0.0
 
+    use_amp = bool(use_amp and ("cuda" in str(device).lower() or "mps" in str(device).lower()))
+    amp_dtype = torch.float16 if "cuda" in str(device).lower() else torch.bfloat16
+
     with torch.inference_mode():
         for X, y in tqdm(val_dataLoader):
-            X, y = X.to(device), y.to(device)
-            raw_logits = model(X)
-            loss = loss_fn(raw_logits, y)
+            X, y = X.to(device, non_blocking=True), y.to(device, non_blocking=True)
+            if use_amp:
+                with autocast(dtype=amp_dtype):
+                    raw_logits = model(X)
+                    loss = loss_fn(raw_logits, y)
+            else:
+                raw_logits = model(X)
+                loss = loss_fn(raw_logits, y)
             val_loss += loss.item()
-            val_acc = accuracy_fn(y, torch.argmax(raw_logits, dim=1))
+            val_acc += accuracy_fn(y, torch.argmax(raw_logits, dim=1))
 
     val_loss /= len(val_dataLoader)
     val_acc /= len(val_dataLoader)
@@ -150,7 +178,10 @@ def fit(model: nn.Module,
         device: str,
         accuracy_fn=accuracy_fn,
         scheduler: torch.optim.Optimizer = None,
-        writer: torch.utils.tensorboard.writer.SummaryWriter = None):
+        writer: torch.utils.tensorboard.writer.SummaryWriter = None,
+        use_amp: bool = True,
+        compile_model: bool = False,
+        enable_tf32: bool = True):
     """
     Performs training of the model with the given data, loss function and optimizer and other hyperparameters.
 
@@ -174,6 +205,30 @@ def fit(model: nn.Module,
 
     history = defaultdict(list)
     start_timer = timer()
+
+    # Enable cuDNN benchmark for potential speedups on fixed-size inputs
+    if "cuda" in str(device).lower():
+        cudnn.benchmark = True
+        if enable_tf32:
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
+            # Prefer TF32 / reduced precision matmuls when beneficial
+            try:
+                torch.set_float32_matmul_precision("medium")
+            except Exception:
+                pass
+
+    # Optionally compile the model (PyTorch 2.0+)
+    if compile_model and hasattr(torch, "compile"):
+        try:
+            model = torch.compile(model)
+            print("Model compiled with torch.compile")
+        except Exception as e:
+            print(f"torch.compile failed: {e}")
+
+    use_amp = bool(use_amp and ("cuda" in str(device).lower() or "mps" in str(device).lower()))
+    scaler = GradScaler(enabled=use_amp) if use_amp else None
+
     for epoch in tqdm(range(epochs)):
         print(f"Epoch = {epoch}")
         train_loss, train_acc = train_step(model=model,
@@ -181,12 +236,15 @@ def fit(model: nn.Module,
                                          loss_fn=loss_fn,
                                          optimizer=optimizer,
                                          accuracy_fn=accuracy_fn,
-                                         device=device)
+                                         device=device,
+                                         use_amp=use_amp,
+                                         scaler=scaler)
         val_loss, val_acc = val_step(model=model,
                                     val_dataLoader=val_dataLoader,
                                     loss_fn=loss_fn,
                                     accuracy_fn=accuracy_fn,
-                                    device=device)
+                                    device=device,
+                                    use_amp=use_amp)
         if scheduler is not None:
             print(f"Current Learning Rate = {scheduler.get_last_lr()[0]}")
             scheduler.step()
@@ -211,7 +269,8 @@ def fit(model: nn.Module,
                               tag_scalar_dict={"train_acc" : train_acc,
                                               "val_acc" : val_acc},
                               global_step=epoch)
-            writer.close()
+    if writer is not None:
+        writer.close()
     end_timer = timer()
     print(f"Total time taken for training = {end_timer-start_timer: .2f} seconds.")
     return history
